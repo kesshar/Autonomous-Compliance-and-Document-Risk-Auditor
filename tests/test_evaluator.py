@@ -51,3 +51,124 @@ def test_evaluator_end_to_end(mini_squad_file: Path, tmp_path: Path):
         assert "--- MACRO AVERAGE ---" in csv_text
         assert "--- MICRO AVERAGE ---" in csv_text
 
+
+def test_evaluator_presence_and_span_matching():
+    from src.data.schema import ClauseAnnotation, ContractDocument, EvidenceSpan
+    from src.extraction.interface import BaseExtractor
+    from src.extraction.schema import ExtractionResult, ExtractionStatus
+
+    class StubExtractor(BaseExtractor):
+        def __init__(self, responses):
+            self.responses = responses
+
+        def extract(
+            self,
+            contract_text: str,
+            category_name: str,
+            category_description: str,
+            source_document_identifier=None,
+        ) -> ExtractionResult:
+            return self.responses[(source_document_identifier, category_name)]
+
+    doc = ContractDocument(
+        id="DOC_1",
+        title="DOC_1",
+        text=(
+            "This Agreement is dated 9th day of October, 2001. "
+            "Supplier shall maintain commercial general liability insurance at all times. "
+            "This Agreement shall be governed and construed according to the laws of the State of Kansas."
+        ),
+        annotations={
+            "Insurance": ClauseAnnotation(
+                contract_id="DOC_1",
+                category_name="Insurance",
+                is_present=True,
+                answers=["Supplier shall maintain commercial general liability insurance at all times."],
+                evidence_spans=[
+                    EvidenceSpan(
+                        text="Supplier shall maintain commercial general liability insurance at all times.",
+                        start_char=51,
+                        end_char=126,
+                    )
+                ],
+            ),
+            "Governing Law": ClauseAnnotation(
+                contract_id="DOC_1",
+                category_name="Governing Law",
+                is_present=True,
+                answers=["This Agreement shall be governed and construed according to the laws of the State of Kansas."],
+            ),
+            "Agreement Date": ClauseAnnotation(
+                contract_id="DOC_1",
+                category_name="Agreement Date",
+                is_present=True,
+                answers=["9th day of October, 2001"],
+            ),
+        },
+    )
+
+    # 1. Valid evidence for "Yes", valid short state "Kansas", and wrong date "October 1, 2001"
+    stub = StubExtractor({
+        ("DOC_1", "Insurance"): ExtractionResult(
+            category="Insurance",
+            extracted_value="Yes",
+            clause_text="Supplier shall maintain commercial general liability insurance",
+            evidence=["maintain commercial general liability insurance"],
+            confidence=0.8,
+            status=ExtractionStatus.FOUND,
+        ),
+        ("DOC_1", "Governing Law"): ExtractionResult(
+            category="Governing Law",
+            extracted_value="Kansas",
+            clause_text="laws of the State of Kansas",
+            evidence=["laws of the State of Kansas"],
+            confidence=0.85,
+            status=ExtractionStatus.FOUND,
+        ),
+        ("DOC_1", "Agreement Date"): ExtractionResult(
+            category="Agreement Date",
+            extracted_value="October 1, 2001",
+            clause_text="October 1, 2001",
+            evidence=["October 1, 2001"],
+            confidence=0.85,
+            status=ExtractionStatus.FOUND,
+        ),
+    })
+
+    evaluator = ExtractionEvaluator(extractor=stub)
+    report = evaluator.evaluate_documents({"DOC_1": doc}, ["Insurance", "Governing Law", "Agreement Date"])
+
+    assert report.categories["Insurance"].true_positives == 1
+    assert report.categories["Insurance"].f1 == 1.0
+    assert report.categories["Governing Law"].true_positives == 1
+    assert report.categories["Governing Law"].f1 == 1.0
+    assert report.categories["Agreement Date"].true_positives == 0
+    assert report.categories["Agreement Date"].false_positives == 1
+
+    # 2. "Yes" with WRONG/unrelated evidence must NOT count as a true positive
+    wrong_stub = StubExtractor({
+        ("DOC_1", "Insurance"): ExtractionResult(
+            category="Insurance",
+            extracted_value="Yes",
+            clause_text="This Agreement is dated 9th day of October, 2001.",
+            evidence=["dated 9th day of October"],
+            confidence=0.8,
+            status=ExtractionStatus.FOUND,
+        ),
+        ("DOC_1", "Governing Law"): ExtractionResult(
+            category="Governing Law",
+            extracted_value="California",
+            clause_text="organized under the laws of California",
+            evidence=["laws of California"],
+            confidence=0.85,
+            status=ExtractionStatus.FOUND,
+        ),
+    })
+    wrong_eval = ExtractionEvaluator(extractor=wrong_stub)
+    wrong_report = wrong_eval.evaluate_documents({"DOC_1": doc}, ["Insurance", "Governing Law"])
+    assert wrong_report.categories["Insurance"].true_positives == 0
+    assert wrong_report.categories["Insurance"].false_positives == 1
+    assert wrong_report.categories["Governing Law"].true_positives == 0
+    assert wrong_report.categories["Governing Law"].false_positives == 1
+
+

@@ -7,11 +7,11 @@ import datetime
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from pydantic import BaseModel, Field
 
 from src.data.loader import load_category_aliases
-from src.data.schema import ContractDocument
+from src.data.schema import ContractDocument, EvidenceSpan
 from src.evaluation.metrics import (
     AggregateMetrics,
     CategoryMetrics,
@@ -23,6 +23,7 @@ from src.extraction.interface import BaseExtractor
 from src.extraction.normalizer import (
     check_exact_match,
     compute_token_jaccard,
+    normalize_boolean,
     normalize_text,
 )
 from src.extraction.schema import ExtractionResult, ExtractionStatus
@@ -65,6 +66,7 @@ class ExtractionEvaluator:
 
         # Load category metadata
         self.category_descriptions: Dict[str, str] = {}
+        self.category_task_types: Dict[str, str] = {}
         config_p = Path(category_config_path)
         if config_p.is_file():
             import yaml
@@ -72,6 +74,8 @@ class ExtractionEvaluator:
                 data = yaml.safe_load(f) or {}
                 for c in data.get("categories", []) + data.get("rules", []):
                     self.category_descriptions[c["name"]] = c.get("description", "")
+                    if "task_type" in c:
+                        self.category_task_types[c["name"]] = c["task_type"]
 
     def evaluate_documents(
         self,
@@ -180,29 +184,12 @@ class ExtractionEvaluator:
                         })
                 else:
                     # Model found something and Gold has answers
-                    match_found = False
-                    best_jaccard = 0.0
-                    is_em = False
-
-                    for ans in gold_answers:
-                        # Compute token Jaccard & exact match
-                        jaccard = compute_token_jaccard(ans, pred_val)
-                        if jaccard > best_jaccard:
-                            best_jaccard = jaccard
-                        em = check_exact_match(ans, pred_val, category=category_name)
-                        if em:
-                            is_em = True
-
-                        # For Parties or substring clauses, allow substring match
-                        is_substr = False
-                        if "parties" in category_name.lower():
-                            norm_ans = normalize_text(ans)
-                            norm_pred = normalize_text(pred_val)
-                            is_substr = (norm_ans in norm_pred) or (norm_pred in norm_ans)
-
-                        if jaccard >= self.iou_threshold or em or is_substr:
-                            match_found = True
-                            break
+                    match_found, best_jaccard, is_em = self._match_prediction(
+                        pred=pred,
+                        gold_answers=gold_answers,
+                        gold_spans=gold.evidence_spans if gold else [],
+                        category_name=category_name,
+                    )
 
                     jaccard_scores.append(best_jaccard)
                     if is_em:
@@ -220,6 +207,7 @@ class ExtractionEvaluator:
                                 "category": category_name,
                                 "gold_answers": gold_answers[:2],
                                 "predicted_value": pred_val,
+                                "predicted_clause": (pred.clause_text or "")[:200],
                                 "best_jaccard": round(best_jaccard, 4),
                             })
 
@@ -250,6 +238,128 @@ class ExtractionEvaluator:
         )
 
         return {"metrics": metrics, "errors": errors}
+
+    def _match_prediction(
+        self,
+        pred: ExtractionResult,
+        gold_answers: List[str],
+        gold_spans: List[EvidenceSpan],
+        category_name: str,
+    ) -> Tuple[bool, float, bool]:
+        """Matches a prediction against gold answers and evidence spans.
+
+        Evaluates extracted_value (when non-generic) alongside verbatim evidence
+        snippets and clause_text so presence/boolean predictions with supporting
+        clauses are scored accurately against CUAD clause spans.
+        """
+        generic_booleans = {"yes", "no", "true", "false", "present", "found", "not present", "not found"}
+
+        gold_texts: List[str] = list(
+            dict.fromkeys(
+                [a for a in gold_answers if a and a.strip()]
+                + [s.text for s in gold_spans if s.text and s.text.strip()]
+            )
+        )
+        if not gold_texts:
+            return False, 0.0, False
+
+        candidates: List[Tuple[str, bool]] = []
+        pred_val = (pred.extracted_value or "").strip()
+        is_generic_bool = pred_val.lower() in generic_booleans
+
+        if pred_val and not is_generic_bool:
+            candidates.append((pred_val, True))
+        elif is_generic_bool and not gold_spans and all(
+            normalize_boolean(g) is not None for g in gold_answers
+        ):
+            candidates.append((pred_val, True))
+
+        for ev in pred.evidence:
+            if ev and ev.strip():
+                candidates.append((ev.strip(), False))
+        if pred.clause_text and pred.clause_text.strip():
+            candidates.append((pred.clause_text.strip(), False))
+
+        if not candidates:
+            return False, 0.0, False
+
+        # Spatial offset overlap if both prediction offsets and gold spans exist
+        offset_match = False
+        if pred.char_offsets and gold_spans:
+            p_start, p_end = pred.char_offsets
+            for gs in gold_spans:
+                if max(p_start, gs.start_char) < min(p_end, gs.end_char):
+                    offset_match = True
+                    break
+
+        match_found = offset_match
+        best_jaccard = 0.0
+        is_em = False
+
+        for gold_str in gold_texts:
+            for cand_str, is_val_cand in candidates:
+                jaccard = compute_token_jaccard(gold_str, cand_str)
+                if jaccard > best_jaccard:
+                    best_jaccard = jaccard
+
+                em = check_exact_match(gold_str, cand_str, category=category_name)
+                if em:
+                    is_em = True
+
+                if (
+                    jaccard >= self.iou_threshold
+                    or em
+                    or self._is_span_contained(gold_str, cand_str, category_name, is_val_cand)
+                ):
+                    match_found = True
+
+        return match_found, best_jaccard, is_em
+
+    @staticmethod
+    def _is_span_contained(
+        gold_str: str,
+        cand_str: str,
+        category_name: str,
+        is_value_candidate: bool,
+    ) -> bool:
+        """Checks safe sub-span or token containment between predicted text and gold clause."""
+        norm_g = normalize_text(gold_str)
+        norm_c = normalize_text(cand_str)
+        if not norm_g or not norm_c:
+            return False
+
+        cat_lower = category_name.lower()
+
+        if "parties" in cat_lower and is_value_candidate:
+            return (norm_g in norm_c) or (norm_c in norm_g)
+
+        # Dates must match via check_exact_match (normalized ISO date) or Jaccard IoU
+        if "date" in cat_lower and is_value_candidate:
+            return False
+
+        g_tokens = norm_g.split()
+        c_tokens = norm_c.split()
+        if not g_tokens or not c_tokens:
+            return False
+
+        g_set = set(g_tokens)
+        c_set = set(c_tokens)
+
+        if is_value_candidate:
+            return len(norm_c) >= 3 and (c_set.issubset(g_set) or g_set.issubset(c_set))
+
+        # Evidence / clause_text span matching
+        if len(c_tokens) >= 2 and norm_c in norm_g:
+            return True
+        if len(g_tokens) >= 2 and norm_g in norm_c:
+            return True
+
+        if len(c_tokens) >= 4 and len(g_tokens) >= 4:
+            overlap = len(g_set & c_set)
+            if overlap >= 3 and max(overlap / len(c_set), overlap / len(g_set)) >= 0.70:
+                return True
+
+        return False
 
     @staticmethod
     def save_reports(

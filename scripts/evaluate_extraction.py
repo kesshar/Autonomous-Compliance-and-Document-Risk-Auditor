@@ -153,7 +153,9 @@ def main():
     else:
         adapter = CustomIndianAdapter()
 
-    documents = adapter.load(data_path, max_documents=args.max_docs)
+    use_split_filter = args.split != "all" and args.dataset == "cuad" and args.split_manifest.exists()
+    load_limit = None if use_split_filter else args.max_docs
+    documents = adapter.load(data_path, max_documents=load_limit)
     if not documents:
         print(f"[ERROR] No documents loaded from {data_path}.", file=sys.stderr)
         sys.exit(1)
@@ -164,11 +166,13 @@ def main():
         if discovered:
             target_categories = discovered
 
-    # 5. Filter by Split if applicable
-    if args.split != "all" and args.dataset == "cuad" and args.split_manifest.exists():
+    # 5. Filter by Split if applicable, then apply --max-docs to the target split
+    if use_split_filter:
         print(f"[INFO] Filtering documents using split '{args.split}' from {args.split_manifest}...")
         manifest = load_splits(args.split_manifest)
         documents = filter_documents_by_split(documents, manifest, args.split)
+        if args.max_docs is not None and len(documents) > args.max_docs:
+            documents = dict(list(documents.items())[: args.max_docs])
         print(f"[INFO] {len(documents)} documents retained in '{args.split}' split.")
 
     # 6. Run Evaluation
